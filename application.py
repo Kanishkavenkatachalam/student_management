@@ -1,314 +1,233 @@
 
 import os
+import re
 import csv
 import io
 import json
-from decimal import Decimal
-from datetime import date
-from functools import wraps
-
+import statistics
+from datetime import datetime, date
+from flask import Flask, request, redirect, url_for, session, flash, render_template_string, Response
 import psycopg
-from psycopg.rows import dict_row
 
-from flask import (
-    Flask, request, redirect, url_for,
-    session, flash, render_template_string, Response
-)
-
-# Create Flask application
 app = Flask(__name__)
-
-# Read configuration from environment variables
 app.secret_key = os.environ["SECRET_KEY"]
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 APP_PASSWORD = os.environ["APP_PASSWORD"]
 
 
-# Connect to Neon PostgreSQL database
-def get_db():
-    return psycopg.connect(
-        DATABASE_URL,
-        row_factory=dict_row
-    )
+def get_db_connection():
+    return psycopg.connect(DATABASE_URL)
 
 
-# Create student table
 def init_db():
-    with get_db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS students (
-                student_id VARCHAR(30) PRIMARY KEY,
-                name VARCHAR(100) NOT NULL,
-                gender VARCHAR(20) NOT NULL,
-                age INTEGER NOT NULL,
-                department VARCHAR(50) NOT NULL,
-                email VARCHAR(120) NOT NULL,
-                phone VARCHAR(20) NOT NULL,
-                city VARCHAR(60) NOT NULL,
-                marks NUMERIC(5,2) NOT NULL,
-                scholarship_fee NUMERIC(10,2) NOT NULL,
-                join_date DATE NOT NULL
-            )
-        """)
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS raw_student_records (
+                    record_id BIGSERIAL PRIMARY KEY,
+                    student_id TEXT,
+                    name TEXT,
+                    gender TEXT,
+                    age TEXT,
+                    department TEXT,
+                    email TEXT,
+                    phone TEXT,
+                    city TEXT,
+                    marks TEXT,
+                    scholarship_fee TEXT,
+                    join_date TEXT
+                )
+            """)
+        conn.commit()
 
 
-# Restrict pages to logged-in users
-def login_required(function):
-    @wraps(function)
-    def wrapper(*args, **kwargs):
-        if not session.get("logged_in"):
-            return redirect(url_for("login"))
-        return function(*args, **kwargs)
-    return wrapper
-
-
-# Login page
 LOGIN_PAGE = """
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Student Management Login</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <style>
-        body {
-            font-family: Arial;
-            background: #eef2f7;
-            padding: 40px 15px;
-        }
-        .container {
-            max-width: 380px;
-            margin: auto;
-            background: white;
-            padding: 25px;
-            border-radius: 12px;
-        }
-        input, button {
-            width: 100%;
-            padding: 12px;
-            margin-top: 12px;
-            box-sizing: border-box;
-        }
-        button {
-            background: #1769aa;
-            color: white;
-            border: none;
-            cursor: pointer;
-        }
-    </style>
+<title>Student Dataset Login</title>
+<style>
+* { box-sizing: border-box; }
+body {
+    font-family: Arial;
+    background: #f1f4f8;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    margin: 0;
+}
+.login-box {
+    background: white;
+    padding: 30px;
+    width: 350px;
+    border-radius: 10px;
+    box-shadow: 0 3px 15px #ccc;
+}
+input, button {
+    width: 100%;
+    padding: 11px;
+    margin-top: 12px;
+    border: 1px solid #ccc;
+    border-radius: 5px;
+}
+button {
+    background: #1769aa;
+    color: white;
+    border: none;
+    cursor: pointer;
+}
+.error { color: red; }
+</style>
 </head>
 <body>
-    <div class="container">
-        <h2>Student Management System</h2>
-        <form method="POST">
-            <label>Application Password</label>
-            <input type="password" name="password" required>
-            <button type="submit">Login</button>
-        </form>
-        {% for message in get_flashed_messages() %}
-            <p>{{ message }}</p>
-        {% endfor %}
-    </div>
+<div class="login-box">
+    <h2>Student Dataset Login</h2>
+    {% for message in get_flashed_messages() %}
+        <p class="error">{{ message }}</p>
+    {% endfor %}
+    <form method="POST">
+        <input type="password" name="password" placeholder="Enter password" required>
+        <button type="submit">Login</button>
+    </form>
+</div>
 </body>
 </html>
 """
 
 
-# Main application page
-HOME_PAGE = """
+DASHBOARD_PAGE = """
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Student Management System</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-
-    <style>
-        body {
-            font-family: Arial, sans-serif;
-            background: #f2f5f9;
-            margin: 0;
-            padding: 20px;
-        }
-        .container {
-            max-width: 1100px;
-            margin: auto;
-        }
-        .panel {
-            background: white;
-            padding: 20px;
-            margin-bottom: 20px;
-            border-radius: 10px;
-        }
-        .form-grid {
-            display: grid;
-            grid-template-columns: repeat(
-                auto-fit, minmax(220px, 1fr)
-            );
-            gap: 12px;
-        }
-        input, select, button {
-            width: 100%;
-            padding: 11px;
-            box-sizing: border-box;
-            margin-top: 6px;
-        }
-        button, .link-button {
-            background: #1769aa;
-            color: white;
-            border: none;
-            border-radius: 5px;
-            padding: 11px;
-            cursor: pointer;
-            text-decoration: none;
-            display: inline-block;
-        }
-        .actions {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 10px;
-            margin-bottom: 15px;
-        }
-        .table-wrap {
-            overflow-x: auto;
-        }
-        table {
-            border-collapse: collapse;
-            width: 100%;
-            background: white;
-        }
-        th, td {
-            border: 1px solid #ddd;
-            padding: 9px;
-            text-align: left;
-            white-space: nowrap;
-        }
-        th {
-            background: #1769aa;
-            color: white;
-        }
-        .message {
-            background: #e1f5e7;
-            padding: 10px;
-            margin-bottom: 10px;
-        }
-        @media (max-width: 600px) {
-            body {
-                padding: 10px;
-            }
-        }
-    </style>
+<title>Student Data Management</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+* { box-sizing: border-box; }
+body {
+    font-family: Arial, sans-serif;
+    background: #f1f4f8;
+    margin: 0;
+    padding: 15px;
+    color: #222;
+}
+.container {
+    background: white;
+    padding: 25px;
+    border-radius: 12px;
+    margin: 0 auto 22px;
+    max-width: 1600px;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.04);
+}
+h2 { margin-top: 0; }
+.description { margin-bottom: 18px; }
+.form-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px 20px;
+}
+label {
+    display: block;
+    font-weight: bold;
+    margin-bottom: 6px;
+}
+.form-grid input {
+    width: 100%;
+    padding: 10px;
+    border: 1px solid #bbb;
+    border-radius: 5px;
+    font-size: 14px;
+}
+button, .button {
+    display: inline-block;
+    padding: 11px 17px;
+    background: #1769aa;
+    color: white;
+    border: none;
+    border-radius: 5px;
+    text-decoration: none;
+    cursor: pointer;
+    margin-top: 17px;
+}
+.green { background: #23834a; }
+.red { background: #c0392b; }
+.notice {
+    background: #fff2d2;
+    padding: 13px;
+    border-radius: 7px;
+    margin: 15px 0;
+}
+.success { color: green; }
+.table-wrap { overflow-x: auto; }
+table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 15px;
+    white-space: nowrap;
+    font-size: 14px;
+}
+th {
+    background: #1769aa;
+    color: white;
+}
+th, td {
+    border: 1px solid #ddd;
+    padding: 10px;
+    text-align: left;
+}
+tr:nth-child(even) { background: #f8f9fb; }
+@media(max-width: 750px) {
+    .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media(max-width: 480px) {
+    body { padding: 8px; }
+    .container { padding: 15px; }
+    .form-grid { grid-template-columns: 1fr; }
+}
+</style>
 </head>
-
 <body>
-<div class="container">
 
-    <h1>Student Management System</h1>
-    <p>Enter and manage student records in the shared database.</p>
+<div class="container">
+    <h2>Student Data Entry</h2>
+    <p class="description">
+        Enter student data in different formats. Original values are stored without cleaning.
+    </p>
 
     {% for message in get_flashed_messages() %}
-        <div class="message">{{ message }}</div>
+        <p class="success">{{ message }}</p>
     {% endfor %}
 
-    <div class="panel">
-        <h2>Enter Student Details</h2>
-
-        <form action="/add" method="POST">
-            <div class="form-grid">
-
-                <div>
-                    <label>Student ID</label>
-                    <input name="student_id" required>
-                </div>
-
-                <div>
-                    <label>Name</label>
-                    <input name="name" required>
-                </div>
-
-                <div>
-                    <label>Gender</label>
-                    <select name="gender" required>
-                        <option value="">Select Gender</option>
-                        <option>Male</option>
-                        <option>Female</option>
-                        <option>Other</option>
-                    </select>
-                </div>
-
-                <div>
-                    <label>Age</label>
-                    <input type="number" name="age"
-                           min="17" max="100" required>
-                </div>
-
-                <div>
-                    <label>Department</label>
-                    <input name="department" required>
-                </div>
-
-                <div>
-                    <label>Email</label>
-                    <input type="email" name="email" required>
-                </div>
-
-                <div>
-                    <label>Phone</label>
-                    <input type="tel" name="phone" required>
-                </div>
-
-                <div>
-                    <label>City</label>
-                    <input name="city" required>
-                </div>
-
-                <div>
-                    <label>Marks</label>
-                    <input type="number" name="marks"
-                           min="0" max="100" step="0.01" required>
-                </div>
-
-                <div>
-                    <label>Scholarship Fee</label>
-                    <input type="number" name="scholarship_fee"
-                           min="0" step="0.01" required>
-                </div>
-
-                <div>
-                    <label>Join Date</label>
-                    <input type="date" name="join_date" required>
-                </div>
-
-            </div>
-
-            <br>
-            <button type="submit">Save Student Record</button>
-        </form>
-    </div>
-
-    <div class="panel">
-        <h2>Student Dataset</h2>
-
-        <div class="actions">
-            <a class="link-button" href="/export/csv">
-                Download CSV
-            </a>
-
-            <a class="link-button" href="/export/json">
-                Download JSON
-            </a>
-
-            <a class="link-button" href="/logout">
-                Logout
-            </a>
+    <form method="POST" action="{{ url_for('add_record') }}">
+        <div class="form-grid">
+            <div><label>Student ID</label><input name="student_id" type="text"></div>
+            <div><label>Name</label><input name="name" type="text"></div>
+            <div><label>Gender</label><input name="gender" type="text"></div>
+            <div><label>Age</label><input name="age" type="text"></div>
+            <div><label>Department</label><input name="department" type="text"></div>
+            <div><label>Email</label><input name="email" type="text"></div>
+            <div><label>Phone</label><input name="phone" type="text"></div>
+            <div><label>City</label><input name="city" type="text"></div>
+            <div><label>Marks</label><input name="marks" type="text"></div>
+            <div><label>Scholarship Fee</label><input name="scholarship_fee" type="text"></div>
+            <div><label>Join Date</label><input name="join_date" type="text"></div>
         </div>
+        <button type="submit">Save Raw Record</button>
+    </form>
+</div>
 
-        <p>Total student records:
-            <strong>{{ students|length }}</strong>
-        </p>
-
-        <div class="table-wrap">
-            <table>
+<div class="container">
+    <h2>Raw Student Dataset</h2>
+    <p>Total raw records: <b>{{ records|length }}</b></p>
+    <div class="notice">
+        Original submitted data is displayed without cleaning or duplicate removal.
+    </div>
+    <div class="table-wrap">
+        <table>
+            <thead>
                 <tr>
+                    <th>Record ID</th>
                     <th>Student ID</th>
                     <th>Name</th>
                     <th>Gender</th>
@@ -321,205 +240,326 @@ HOME_PAGE = """
                     <th>Scholarship Fee</th>
                     <th>Join Date</th>
                 </tr>
-
-                {% for s in students %}
+            </thead>
+            <tbody>
+                {% for record in records %}
                 <tr>
-                    <td>{{ s.student_id }}</td>
-                    <td>{{ s.name }}</td>
-                    <td>{{ s.gender }}</td>
-                    <td>{{ s.age }}</td>
-                    <td>{{ s.department }}</td>
-                    <td>{{ s.email }}</td>
-                    <td>{{ s.phone }}</td>
-                    <td>{{ s.city }}</td>
-                    <td>{{ s.marks }}</td>
-                    <td>{{ s.scholarship_fee }}</td>
-                    <td>{{ s.join_date }}</td>
+                    {% for value in record %}
+                    <td>{{ value if value is not none else "" }}</td>
+                    {% endfor %}
                 </tr>
+                {% else %}
+                <tr><td colspan="12">No records available.</td></tr>
                 {% endfor %}
-            </table>
-        </div>
+            </tbody>
+        </table>
     </div>
-
 </div>
+
+<div class="container">
+    <h2>Cleaned Dataset Export</h2>
+    <p>Cleaning and duplicate removal are applied only during export.</p>
+    <a class="button green" href="{{ url_for('export_csv') }}">Download Cleaned CSV</a>
+    <a class="button green" href="{{ url_for('export_json') }}">Download Cleaned JSON</a>
+    <a class="button red" href="{{ url_for('logout') }}">Logout</a>
+</div>
+
 </body>
 </html>
 """
 
 
-# Login route
-@app.route("/login", methods=["GET", "POST"])
+def is_logged_in():
+    return session.get("logged_in") is True
+
+
+@app.route("/", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
-        if request.form.get("password") == APP_PASSWORD:
+        if request.form.get("password", "") == APP_PASSWORD:
             session["logged_in"] = True
             return redirect(url_for("home"))
-
-        flash("Incorrect password. Please try again.")
-
+        flash("Incorrect password")
     return render_template_string(LOGIN_PAGE)
 
 
-# Home route
-@app.route("/")
-@login_required
+@app.route("/home")
 def home():
-    init_db()
+    if not is_logged_in():
+        return redirect(url_for("login"))
 
-    with get_db() as conn:
-        students = conn.execute(
-            "SELECT * FROM students ORDER BY student_id"
-        ).fetchall()
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT record_id, student_id, name, gender, age,
+                       department, email, phone, city, marks,
+                       scholarship_fee, join_date
+                FROM raw_student_records
+                ORDER BY record_id ASC
+            """)
+            records = cur.fetchall()
 
-    return render_template_string(
-        HOME_PAGE,
-        students=students
-    )
+    return render_template_string(DASHBOARD_PAGE, records=records)
 
 
-# Add student record
 @app.route("/add", methods=["POST"])
-@login_required
-def add_student():
-    try:
-        student_id = request.form["student_id"].strip()
-        name = request.form["name"].strip()
-        gender = request.form["gender"].strip()
-        age = int(request.form["age"])
-        department = request.form["department"].strip()
-        email = request.form["email"].strip()
-        phone = request.form["phone"].strip()
-        city = request.form["city"].strip()
-        marks = Decimal(request.form["marks"])
-        fee = Decimal(request.form["scholarship_fee"])
-        join_date = date.fromisoformat(
-            request.form["join_date"]
-        )
+def add_record():
+    if not is_logged_in():
+        return redirect(url_for("login"))
 
-        if not all([
-            student_id, name, gender, department,
-            email, phone, city
-        ]):
-            raise ValueError("Required field is empty")
+    fields = [
+        "student_id", "name", "gender", "age", "department",
+        "email", "phone", "city", "marks", "scholarship_fee",
+        "join_date"
+    ]
 
-        if age < 17 or age > 100:
-            raise ValueError("Invalid age")
+    values = [request.form.get(field, "") for field in fields]
 
-        if marks < 0 or marks > 100:
-            raise ValueError("Invalid marks")
-
-        if fee < 0:
-            raise ValueError("Invalid fee")
-
-        init_db()
-
-        with get_db() as conn:
-            conn.execute("""
-                INSERT INTO students (
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO raw_student_records (
                     student_id, name, gender, age, department,
-                    email, phone, city, marks,
-                    scholarship_fee, join_date
+                    email, phone, city, marks, scholarship_fee, join_date
                 )
-                VALUES (
-                    %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s
-                )
-            """, (
-                student_id, name, gender, age, department,
-                email, phone, city, marks, fee, join_date
-            ))
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """, values)
+        conn.commit()
 
-        flash("Student record saved successfully!")
-
-    except psycopg.errors.UniqueViolation:
-        flash("This Student ID already exists.")
-
-    except (ValueError, TypeError):
-        flash("Invalid data. Please check all entered values.")
-
-    except Exception:
-        flash("Unable to save the record. Please check the application.")
-
+    flash("Record saved successfully.")
     return redirect(url_for("home"))
 
 
-# Export dataset as CSV
-@app.route("/export/csv")
-@login_required
-def export_csv():
-    init_db()
+def clean_gender(value):
+    value = str(value or "").strip().upper()
+    if value in ["M", "MALE", "MAN"]:
+        return "Male"
+    if value in ["F", "FEMALE", "WOMAN"]:
+        return "Female"
+    if value in ["O", "OTHER"]:
+        return "Other"
+    return ""
 
-    with get_db() as conn:
-        students = conn.execute(
-            "SELECT * FROM students ORDER BY student_id"
-        ).fetchall()
 
-    output = io.StringIO()
+def clean_age(value):
+    match = re.search(r"\d+", str(value or "").strip())
+    if not match:
+        return None
+    age = int(match.group())
+    return age if 17 <= age <= 100 else None
 
-    columns = [
-        "student_id", "name", "gender", "age", "department",
-        "email", "phone", "city", "marks",
-        "scholarship_fee", "join_date"
+
+def clean_marks(value):
+    value = str(value or "").strip().replace("%", "").replace(",", "")
+    try:
+        number = float(value)
+        return number if 0 <= number <= 100 else None
+    except (ValueError, TypeError):
+        return None
+
+
+def clean_fee(value):
+    value = str(value or "").strip()
+    value = re.sub(r"(?i)rs\.?|₹|,", "", value).strip()
+    try:
+        number = float(value)
+        return number if number >= 0 else None
+    except (ValueError, TypeError):
+        return None
+
+
+def clean_date(value):
+    value = str(value or "").strip()
+    formats = [
+        "%Y-%m-%d",
+        "%d-%m-%Y",
+        "%d/%m/%Y",
+        "%m/%d/%Y",
+        "%d-%m-%y",
+        "%d/%m/%y",
+        "%d %b %Y",
+        "%d %B %Y",
+        "%b %d, %Y",
+        "%B %d, %Y"
     ]
 
-    writer = csv.writer(output)
-    writer.writerow(columns)
+    for fmt in formats:
+        try:
+            return datetime.strptime(value, fmt).date()
+        except ValueError:
+            pass
 
-    for student in students:
-        writer.writerow([
-            student[column] for column in columns
-        ])
+    return None
+
+
+def clean_department(value):
+    value = re.sub(r"[^A-Z]", "", str(value or "").upper().strip())
+
+    departments = {
+        "CSE": "CSE",
+        "COMPUTERSCIENCE": "CSE",
+        "COMPUTERSCIENCEENGINEERING": "CSE",
+        "ECE": "ECE",
+        "ELECTRONICS": "ECE",
+        "ELECTRONICSANDCOMMUNICATION": "ECE",
+        "IT": "IT",
+        "INFORMATIONTECHNOLOGY": "IT",
+        "MECH": "MECH",
+        "MECHANICAL": "MECH"
+    }
+
+    return departments.get(value, value)
+
+
+def fill_numeric_missing(records, field):
+    valid = [
+        record[field] for record in records
+        if record[field] is not None
+    ]
+
+    replacement = statistics.median(valid) if valid else 0
+
+    for record in records:
+        if record[field] is None:
+            record[field] = replacement
+
+
+def fill_categorical_missing(records, field):
+    valid = [
+        record[field] for record in records
+        if record[field]
+    ]
+
+    replacement = statistics.mode(valid) if valid else "Not Available"
+
+    for record in records:
+        if not record[field]:
+            record[field] = replacement
+
+
+def get_cleaned_students():
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT student_id, name, gender, age, department,
+                       email, phone, city, marks, scholarship_fee, join_date
+                FROM raw_student_records
+                ORDER BY record_id ASC
+            """)
+            rows = cur.fetchall()
+
+    cleaned = []
+    seen_ids = set()
+
+    for row in rows:
+        student_id = str(row[0] or "").strip()
+        duplicate_key = student_id.casefold()
+
+        if not student_id or duplicate_key in seen_ids:
+            continue
+
+        seen_ids.add(duplicate_key)
+
+        cleaned.append({
+            "Student_ID": student_id,
+            "Name": str(row[1] or "").strip().title(),
+            "Gender": clean_gender(row[2]),
+            "Age": clean_age(row[3]),
+            "Department": clean_department(row[4]),
+            "Email": str(row[5] or "").strip().lower(),
+            "Phone": str(row[6] or "").strip(),
+            "City": str(row[7] or "").strip().title(),
+            "Marks": clean_marks(row[8]),
+            "Scholarship_Fee": clean_fee(row[9]),
+            "Join_Date": clean_date(row[10])
+        })
+
+    for field in ["Age", "Marks", "Scholarship_Fee"]:
+        fill_numeric_missing(cleaned, field)
+
+    valid_dates = [
+        record["Join_Date"] for record in cleaned
+        if record["Join_Date"] is not None
+    ]
+
+    if valid_dates:
+        date_replacement = date.fromordinal(
+            int(statistics.median([d.toordinal() for d in valid_dates]))
+        )
+    else:
+        date_replacement = date.today()
+
+    for record in cleaned:
+        if record["Join_Date"] is None:
+            record["Join_Date"] = date_replacement
+
+    for field in [
+        "Name", "Gender", "Department", "Email", "Phone", "City"
+    ]:
+        fill_categorical_missing(cleaned, field)
+
+    for record in cleaned:
+        record["Join_Date"] = record["Join_Date"].isoformat()
+
+    return cleaned
+
+
+@app.route("/export/csv")
+def export_csv():
+    if not is_logged_in():
+        return redirect(url_for("login"))
+
+    records = get_cleaned_students()
+    output = io.StringIO()
+
+    fields = [
+        "Student_ID", "Name", "Gender", "Age", "Department",
+        "Email", "Phone", "City", "Marks",
+        "Scholarship_Fee", "Join_Date"
+    ]
+
+    writer = csv.DictWriter(output, fieldnames=fields)
+    writer.writeheader()
+    writer.writerows(records)
 
     return Response(
-        output.getvalue(),
-        mimetype="text/csv",
+        "\ufeff" + output.getvalue(),
+        mimetype="text/csv; charset=utf-8",
         headers={
             "Content-Disposition":
-            "attachment; filename=student_dataset.csv"
+            "attachment; filename=cleaned_student_dataset.csv"
         }
     )
 
 
-# Export dataset as JSON
 @app.route("/export/json")
-@login_required
 def export_json():
-    init_db()
+    if not is_logged_in():
+        return redirect(url_for("login"))
 
-    with get_db() as conn:
-        students = conn.execute(
-            "SELECT * FROM students ORDER BY student_id"
-        ).fetchall()
-
-    records = []
-
-    for student in students:
-        record = dict(student)
-        record["join_date"] = record["join_date"].isoformat()
-        record["marks"] = float(record["marks"])
-        record["scholarship_fee"] = float(
-            record["scholarship_fee"]
-        )
-        records.append(record)
+    records = get_cleaned_students()
 
     return Response(
-        json.dumps(records, indent=4),
+        json.dumps(records, indent=4, ensure_ascii=False),
         mimetype="application/json",
         headers={
             "Content-Disposition":
-            "attachment; filename=student_dataset.json"
+            "attachment; filename=cleaned_student_dataset.json"
         }
     )
 
 
-# Logout route
 @app.route("/logout")
 def logout():
     session.clear()
     return redirect(url_for("login"))
 
 
-# Run application
+init_db()
+
 if __name__ == "__main__":
-    init_db()
-    app.run(debug=True)
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 5000)),
+        debug=False
+    )
